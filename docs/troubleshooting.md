@@ -25,6 +25,15 @@ Unprefixed exports and direct 4318 exports use `unknown`; missing source values
 also show as Unknown in Grafana. Do not relabel those rows as VS Code.
 An All source filter retains them in totals; coaching ignores that filter.
 
+If Agent Host logs show `forward to http://127.0.0.1:4319/vscode failed:
+upstream returned HTTP 404`, set `chat.agentHost.otel.otlpEndpoint` to
+`http://127.0.0.1:4319/vscode/v1/traces`, then fully quit and reopen Insiders.
+Agent Host preserves a non-root endpoint path instead of appending the traces
+path. Keep the extension's `github.copilot.chat.otel.otlpEndpoint` at the base
+URL `http://127.0.0.1:4319/vscode`; desktop's explicit per-signal endpoints
+remain unchanged. Verify fresh Azure spans separately for VS Code and desktop;
+one source's recent activity can hide a failure in the other.
+
 `unknown_session` means no eligible exact ID match. The desktop workspace UUID
 is not its runtime conversation UUID, and not every emitted span is covered by
 the local catalog. Do not treat unknown IDs as proof of a particular client.

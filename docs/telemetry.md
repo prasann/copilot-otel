@@ -35,7 +35,7 @@ For Agent Host sessions:
 {
   "chat.agentHost.otel.enabled": true,
   "chat.agentHost.otel.exporterType": "otlp-http",
-  "chat.agentHost.otel.otlpEndpoint": "http://127.0.0.1:4318",
+  "chat.agentHost.otel.otlpEndpoint": "http://127.0.0.1:4318/v1/traces",
   "chat.agentHost.otel.captureContent": false,
   "chat.agentHost.otel.captureIdentity": false,
   "chat.agentHost.otel.outfile": "",
@@ -128,8 +128,20 @@ Expect `status: "ok"` and `collector: "reachable"`. The
 `cloud_delivery: "not_checked"` field is deliberate: this checks local
 reachability only.
 
-Change the enabled VS Code endpoint above to `http://127.0.0.1:4319/vscode`,
-then restart the appropriate host. Desktop uses the launch below. Policy
+Configure the enabled VS Code client above:
+
+| Setting | Gateway endpoint |
+| --- | --- |
+| `chat.agentHost.otel.otlpEndpoint` | `http://127.0.0.1:4319/vscode/v1/traces` |
+| `github.copilot.chat.otel.otlpEndpoint` | `http://127.0.0.1:4319/vscode` |
+
+Agent Host treats a non-root endpoint path as the complete traces URL; it does
+not append `/v1/traces` to `/vscode`. The extension uses a base URL and appends
+the signal path. Both clients can share the gateway with desktop's separate
+`/desktop` routes. Fully quit and reopen Insiders for Agent Host changes;
+reload the window for extension-only changes.
+
+Desktop uses the launch below. Policy
 changes require a gateway restart. Switching policy versions or changing a
 version-1 allowlist also requires reinstalling the stopped collector.
 Restart the gateway after code updates; reinstall the stopped collector for
