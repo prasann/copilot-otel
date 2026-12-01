@@ -43,7 +43,7 @@ zero items; optional monitoring records completion separately from dashboard ite
 
 1. Follow [Azure setup](azure-setup.md) so the `INSIGHTS_*` outputs exist.
 2. Fill the Azure model settings in `.env` from `.env.example`.
-3. Sign in to `copilot`, `az`, and `azd`.
+3. Sign in to `copilot`, GitHub CLI (`gh auth login`), `az`, and `azd`.
 
 ```bash
 .venv/bin/python -m tools.coaching enable --execute
@@ -70,11 +70,23 @@ The LaunchAgent **Copilot Daily Coaching**
 (`~/Library/LaunchAgents/Copilot Daily Coaching.plist`) runs at 09:00 local time
 and checks hourly, so a missed run catches up after wake or login. Installation
 defers the first scheduled run to the next 09:00. The job does not wake the Mac.
+Scheduled attempts stop at 14:00 IST, leaving time before the existing 15:00 IST
+status notification. A Mac that wakes after the cutoff waits until the next day.
+
+Before starting Chronicle, the worker makes a non-billable GitHub CLI request to
+Copilot's authentication endpoint. If this preflight fails, it retries no sooner
+than one hour later, until the cutoff. The request uses GitHub CLI's signed-in
+identity; it cannot guarantee that Chronicle's own authentication will succeed.
+No automatic retry occurs once Chronicle starts, even if recorded credits are
+zero: a failed CLI process may not report its actual spend. Existing failures
+without preflight tracking are not automatically retried.
 
 ## Limits and cost
 
-- One attempt per local day, scheduled or manual. A failed attempt is not retried
-  automatically; `run --execute --retry` spends another attempt deliberately.
+- At most one attempt that starts Chronicle per local day, unless explicitly
+  overridden with `run --execute --retry`. Only preflight failures retry
+  automatically, hourly and no later than 14:00 IST. Manual runs keep the
+  explicit `--retry` requirement after any attempt and can run after the cutoff.
 - Two Chronicle calls per run, each capped at 30 Copilot AI credits.
   `status` shows recorded credits per run.
 - One Azure model call per run. Actual credit and token usage varies.

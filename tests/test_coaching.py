@@ -1,7 +1,10 @@
 import json
+import sqlite3
 import subprocess
 import tempfile
 import unittest
+from contextlib import closing
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -43,6 +46,9 @@ class CoachingTests(unittest.TestCase):
             "ingestion_endpoint": "https://example.ingest.monitor.azure.com",
             "rule": "dcr-" + "0" * 32, "workspace": "00000000-0000-0000-0000-000000000000",
         }
+        self.preflight_patcher = patch.object(coaching, "preflight")
+        self.preflight = self.preflight_patcher.start()
+        self.addCleanup(self.preflight_patcher.stop)
 
     def execute(self, items=ITEMS, reports=REPORTS, now=NOW, **options) -> tuple[dict, list]:
         calls = []
@@ -276,6 +282,76 @@ class CoachingTests(unittest.TestCase):
         self.assertEqual(self.execute(scheduled=True, now=morning - 3600)[0]["status"], "not_due")
         self.assertEqual(self.execute(scheduled=True, now=morning)[0]["status"], "published")
         self.assertEqual(self.execute(scheduled=True, now=morning + 3600)[0]["status"], "not_due")
+
+    def test_preflight_failure_retries_hourly_and_stops_after_success(self) -> None:
+        morning = datetime(2026, 12, 2, 9, tzinfo=coaching.COACHING_ZONE).timestamp()
+        self.preflight.side_effect = coaching.CoachingError("preflight_github_auth_or_network_failed")
+        for offset in (0, 3600):
+            result, calls = self.execute(scheduled=True, now=morning + offset)
+            self.assertEqual(result["status"], "failed")
+            self.assertTrue(result["retryable"])
+            self.assertEqual(calls, [])
+        self.assertEqual(self.execute(scheduled=True, now=morning + 7199)[0]["status"], "not_due")
+        self.preflight.side_effect = None
+        self.assertEqual(self.execute(scheduled=True, now=morning + 7200)[0]["status"], "published")
+        self.assertEqual(self.execute(scheduled=True, now=morning + 10800)[0]["status"], "not_due")
+
+    def test_retry_cutoff_and_next_day_reset(self) -> None:
+        morning = datetime(2026, 12, 2, 9, tzinfo=coaching.COACHING_ZONE).timestamp()
+        self.preflight.side_effect = subprocess.TimeoutExpired("gh", 30)
+        for hour in range(6):
+            result, calls = self.execute(scheduled=True, now=morning + hour * 3600)
+            self.assertTrue(result["retryable"])
+            self.assertEqual(calls, [])
+        self.assertEqual(self.execute(scheduled=True, now=morning + 6 * 3600)[0]["status"], "not_due")
+        self.preflight.side_effect = None
+        self.assertEqual(self.execute(scheduled=True, now=morning + coaching.DAY)[0]["status"],
+                         "published")
+        self.root = self.root.parent / "late-wake"
+        self.assertEqual(self.execute(scheduled=True, now=morning + 5 * 3600 + 1)[0]["status"],
+                         "not_due")
+        self.preflight.assert_called()
+
+    def test_chronicle_failure_with_unknown_spend_never_retries(self) -> None:
+        morning = datetime(2026, 12, 2, 9, tzinfo=coaching.COACHING_ZONE).timestamp()
+        with coaching.locked(self.root) as db:
+            def fail(*_):
+                raise coaching.CoachingError("chronicle_tips_failed_exit_1")
+
+            result = coaching.run(
+                self.root, db, self.config, morning, scheduled=True,
+                collect=fail,
+            )
+        self.assertFalse(result["retryable"])
+        self.assertEqual(self.execute(scheduled=True, now=morning + 3600)[0]["status"], "not_due")
+
+    def test_legacy_failed_runs_are_not_assumed_safe_to_retry(self) -> None:
+        morning = datetime(2026, 12, 2, 9, tzinfo=coaching.COACHING_ZONE).timestamp()
+        self.root.mkdir(parents=True)
+        with closing(sqlite3.connect(self.root / "runs.db")) as db:
+            db.execute("CREATE TABLE runs (id TEXT PRIMARY KEY, local_day TEXT NOT NULL, "
+                       "created_at REAL NOT NULL, status TEXT NOT NULL, credits REAL)")
+            db.execute("INSERT INTO runs VALUES ('legacy', '2026-12-02', ?, 'failed', 0)",
+                       (morning,))
+            db.commit()
+        self.assertEqual(self.execute(scheduled=True, now=morning + 3600)[0]["status"], "not_due")
+        self.preflight.assert_not_called()
+
+    def test_preflight_is_bounded_content_free_and_does_not_invoke_a_model(self) -> None:
+        self.preflight_patcher.stop()
+        with patch.object(coaching.shutil, "which", return_value="/bin/gh"), \
+                patch.object(coaching.subprocess, "run", return_value=subprocess.CompletedProcess(
+                    [], 1, stdout="private", stderr="private")) as invoke:
+            with self.assertRaisesRegex(coaching.CoachingError,
+                                        "^preflight_github_auth_or_network_failed$"):
+                coaching.preflight()
+            invoke.assert_called_once_with(
+                ["/bin/gh", "api", "--hostname", "github.com", "/copilot_internal/user", "--silent"],
+                capture_output=True, text=True, timeout=30,
+            )
+        with patch.object(coaching.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(coaching.CoachingError, "preflight_github_cli_missing"):
+                coaching.preflight()
 
 
 if __name__ == "__main__":

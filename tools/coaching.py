@@ -136,8 +136,11 @@ def locked(root: Path) -> Generator[sqlite3.Connection, None, None]:
             db.row_factory = sqlite3.Row
             db.execute(
                 "CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, local_day TEXT NOT NULL, "
-                "created_at REAL NOT NULL, status TEXT NOT NULL, credits REAL)"
+                "created_at REAL NOT NULL, status TEXT NOT NULL, credits REAL, "
+                "retryable INTEGER NOT NULL DEFAULT 0)"
             )
+            if "retryable" not in {row["name"] for row in db.execute("PRAGMA table_info(runs)")}:
+                db.execute("ALTER TABLE runs ADD COLUMN retryable INTEGER NOT NULL DEFAULT 0")
             db.execute("UPDATE runs SET status='interrupted' WHERE status='running'")
             db.commit()
             yield db
@@ -299,6 +302,18 @@ def signal(
     return {}
 
 
+def preflight() -> None:
+    binary = shutil.which("gh")
+    if not binary:
+        raise CoachingError("preflight_github_cli_missing")
+    result = subprocess.run(
+        [binary, "api", "--hostname", "github.com", "/copilot_internal/user", "--silent"],
+        capture_output=True, text=True, timeout=30,
+    )
+    if result.returncode:
+        raise CoachingError("preflight_github_auth_or_network_failed")
+
+
 def run(
     root: Path, db: sqlite3.Connection, config: dict[str, Any], now: float,
     scheduled: bool = False, retry: bool = False,
@@ -308,17 +323,33 @@ def run(
         raise CoachingError("Coaching is disabled")
     local = datetime.fromtimestamp(now).astimezone()
     day = local.date().isoformat()
-    done = db.execute("SELECT id, status FROM runs WHERE local_day=?", (day,)).fetchall()
-    if scheduled and (now < (config.get("schedule_after") or 0) or local.hour < 9 or done):
-        return {"status": "not_due"}
-    if done and not retry:
+    done = db.execute(
+        "SELECT id, status, created_at, retryable FROM runs WHERE local_day=? "
+        "ORDER BY created_at DESC", (day,),
+    ).fetchall()
+    if scheduled:
+        deadline = datetime.fromtimestamp(now, COACHING_ZONE).replace(
+            hour=14, minute=0, second=0, microsecond=0).timestamp()
+        if (now < (config.get("schedule_after") or 0) or local.hour < 9 or now > deadline
+                or (done and (not all(row["status"] == "failed" and row["retryable"]
+                                     for row in done)
+                              or now - done[0]["created_at"] < 3600))):
+            return {"status": "not_due"}
+    if done and not retry and not scheduled:
         raise CoachingError("Already attempted today; pass --retry to spend another run")
     run_id = str(uuid.uuid4())
-    db.execute("INSERT INTO runs VALUES (?, ?, ?, 'running', NULL)", (run_id, day, now))
+    db.execute(
+        "INSERT INTO runs (id, local_day, created_at, status, credits) "
+        "VALUES (?, ?, ?, 'running', NULL)", (run_id, day, now),
+    )
     db.commit()
     credits = 0.0
     status = "failed"
+    retryable = True
     try:
+        preflight()
+        # A failed Chronicle invocation need not report its spend; never infer safety from zero credits.
+        retryable = False
         reports = {}
         for kind in REPORTS:
             text, used = collect(kind, root, config)
@@ -361,9 +392,11 @@ def run(
         else:
             reason = str(error) if isinstance(error, CoachingError) else type(error).__name__
         return {"status": "failed", "run_id": run_id, "reason": reason,
+                "retryable": retryable,
                 **signal(root, config, run_id, now, "failed", 0)}
     finally:
-        db.execute("UPDATE runs SET status=?, credits=? WHERE id=?", (status, credits, run_id))
+        db.execute("UPDATE runs SET status=?, credits=?, retryable=? WHERE id=?",
+                   (status, credits, retryable, run_id))
         db.commit()
 
 
@@ -500,13 +533,17 @@ def schedule(root: Path, config: dict[str, Any], install: bool) -> dict[str, Any
     az = shutil.which("az")
     if not az:
         raise CoachingError("Azure CLI is required; run az login before scheduling")
+    gh = shutil.which("gh")
+    if not gh:
+        raise CoachingError("GitHub CLI is required; run gh auth login before scheduling")
     now = datetime.now()
     first = now.replace(hour=9, minute=0, second=0, microsecond=0)
     if first <= now:
         first += timedelta(days=1)
     config["schedule_after"] = first.timestamp()
     atomic_json(root / "policy.json", config)
-    directories = dict.fromkeys([str(Path(az).parent), str(Path(config["copilot"]).parent),
+    directories = dict.fromkeys([str(Path(az).parent), str(Path(gh).parent),
+                                 str(Path(config["copilot"]).parent),
                                  "/usr/bin", "/bin", "/usr/sbin", "/sbin"])
     launch = {
         "Label": LABEL,
@@ -531,7 +568,7 @@ def schedule(root: Path, config: dict[str, Any], install: bool) -> dict[str, Any
         raise
     return {"status": "schedule_installed", "job_name": LABEL,
             "first_scheduled_run": first.astimezone().isoformat(),
-            "catch_up": "hourly after wake/login if the 09:00 run was missed"}
+            "catch_up": "hourly until 14:00 IST; only preflight failures retry automatically"}
 
 
 def main() -> int:
@@ -588,7 +625,7 @@ def main() -> int:
                         "enabled": config["enabled"], "schedule_installed": PLIST.exists(),
                         "first_scheduled_run": config.get("schedule_after"),
                         "recent_runs": [dict(row) for row in db.execute(
-                            "SELECT id, local_day, status, credits FROM runs "
+                            "SELECT id, local_day, status, credits, retryable FROM runs "
                             "ORDER BY created_at DESC LIMIT 7")],
                     }
         print(json.dumps(result, indent=2))

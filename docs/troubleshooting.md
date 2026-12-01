@@ -179,6 +179,8 @@ coaching state folder. Failures report a fixed reason, never report text:
 
 | Reason | Meaning | Action |
 | --- | --- | --- |
+| `preflight_github_auth_or_network_failed` / preflight timeout | Non-billable GitHub connectivity/authentication check failed before Chronicle started | Check network and `gh auth status`; scheduled attempts retry hourly until 14:00 IST |
+| `preflight_github_cli_missing` | GitHub CLI is not on the worker's PATH | Install GitHub CLI and sign in; ensure its directory is on the LaunchAgent PATH |
 | `chronicle_<kind>_failed_exit_N` | Copilot CLI failed (sign-in, flags, credit cap) | Run `copilot -p "/chronicle tips" -s` manually |
 | `chronicle_<kind>_possible_secret` | A secret pattern appeared in the report | Nothing was saved or sent to Azure; run the Chronicle command manually to find the source session |
 | `Item contains disallowed content` / `ValidationError` | Model output failed validation | Inspect the content-free item/schema diagnostics in the local result; see [upload recovery](coaching.md#recovering-a-failed-upload) |
