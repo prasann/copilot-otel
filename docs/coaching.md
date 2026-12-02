@@ -2,6 +2,7 @@
 
 The coaching worker turns Copilot CLI's own session analysis into dashboard rows.
 It never reads conversation files itself.
+Optional project attribution reuses the telemetry resolver's local session metadata.
 
 ```mermaid
 flowchart LR
@@ -16,6 +17,7 @@ flowchart LR
 | Step | Sees | Leaves the Mac to |
 | --- | --- | --- |
 | `/chronicle tips`, `/chronicle standup` | Copilot's local session store (`~/.copilot/session-store.db`), including VS Code Agent Host sessions | Copilot's model service, which already holds those sessions |
+| Optional standup attribution | Read-only telemetry session catalogs and workspace metadata, using the existing attribution policy | Verified session-ID-to-project-alias mappings go only to Copilot's Chronicle call; no local paths |
 | Normalization | Only the two Chronicle reports (~1-2 KB each) | Your Azure OpenAI deployment (`store: false`, strict JSON schema, 2,000 output tokens) |
 | Publishing | Validated items only | Log Analytics `CopilotInsights_CL` via the insights ingestion rule |
 
@@ -32,7 +34,7 @@ default read-only session tools.
 Reports containing private-key or GitHub/AWS token patterns stop before the Azure
 call. Items are rejected unless they match the schema: a fixed category, a title
 up to 160 characters, a detail up to 400 characters, and an empty, `owner/repo`,
-or single-slug repository. Project labels with spaces are left unattributed rather
+or single-slug repository (up to 127 characters). Project labels with spaces are left unattributed rather
 than converted to guessed repository names. The model's strict schema uses the same
 length, count, and repository constraints as local validation.
 Newlines, code fences, local paths, and secret patterns fail the run.
@@ -55,6 +57,30 @@ zero items; optional monitoring records completion separately from dashboard ite
 
 `enable` caches the ingestion endpoint, rule, and workspace IDs in the local policy
 so the scheduled job does not need `azd`. Re-run it after reprovisioning.
+
+### Project names in standup
+
+Reuse the same private policy as [telemetry project attribution](telemetry.md#project-attribution-with-exclusions):
+
+```bash
+.venv/bin/python -m tools.coaching enable --execute \
+  --attribution-policy /absolute/path/to/attribution-policy.json
+```
+
+Standup uses the same resolver for exact session IDs, exclusions, worktrees, and
+alias conflicts. Chronicle receives only verified aliases and their session IDs,
+and is instructed to label each bullet (including open items) with its source
+project. Session IDs and the mapping are not requested in the report; Azure
+normalization still receives only the short reports, not the mapping or paths.
+Attributed standup reports containing session UUIDs are rejected before Azure.
+The dashboard's **Repository** column contains these project aliases, which are
+not necessarily GitHub repository names. Unresolved work stays unattributed;
+unavailable attribution metadata fails the run rather than guessing.
+
+The policy path is retained by subsequent `enable` calls. Without a configured
+policy, standup continues to use only project names explicitly present in the
+Chronicle report. Existing published rows are unchanged; new reports need a new
+scheduled run (or an explicitly requested paid manual run).
 
 Coaching's Azure CLI subprocesses use [a local OpenSSL configuration](../tools/coaching-openssl.cnf)
 that offers conventional TLS groups with P-256 first. This avoids handshake failures

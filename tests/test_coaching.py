@@ -12,6 +12,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
 from tools import coaching
+from tools.attribution import Snapshot
 
 
 NOW = 1_800_000_000.0
@@ -111,7 +112,7 @@ class CoachingTests(unittest.TestCase):
         validator.check_schema(coaching.MODEL_SCHEMA)
         validator.validate({"items": ITEMS})
         boundary = [{**ITEMS[0], "title": "x" * 160, "detail": "x" * 400,
-                     "repository": "x" * 100}] * coaching.MAX_ITEMS
+                     "repository": "x" * 127}] * coaching.MAX_ITEMS
         validator.validate({"items": boundary})
         coaching.ITEMS.validate(boundary)
         invalid = [
@@ -120,7 +121,7 @@ class CoachingTests(unittest.TestCase):
             ([{**ITEMS[0], "title": ""}], "minLength"),
             ([{**ITEMS[0], "title": "x" * 161}], "maxLength"),
             ([{**ITEMS[0], "detail": "x" * 401}], "maxLength"),
-            ([{**ITEMS[1], "repository": "x" * 101}], "maxLength"),
+            ([{**ITEMS[1], "repository": "x" * 128}], "maxLength"),
         ]
         for items, rule in invalid:
             with self.subTest(rule=rule, count=len(items)):
@@ -176,6 +177,58 @@ class CoachingTests(unittest.TestCase):
                         coaching.ROOT / "tools" / "coaching-openssl.cnf")},
                 )
                 self.assertEqual(dict(coaching.os.environ), before)
+
+    def test_standup_reuses_only_unambiguous_session_attribution_without_paths(self) -> None:
+        ids = [str(coaching.uuid.uuid4()) for _ in range(5)]
+        snapshot = Snapshot({
+            ids[0]: {("vscode", ids[0], "msft/COIN_AI_SDK")},
+            ids[1]: {("desktop", ids[1], "personal/copilot-otel")},
+            ids[2]: {("vscode", ids[2], "msft/conflicting")},
+            ids[3]: {("vscode", ids[3], "msft/ambiguous"),
+                     ("desktop", ids[3], "personal/ambiguous")},
+            ids[4]: {("vscode", ids[4], "msft/excluded")},
+        }, {("vscode", ids[4]): "unsupported_source"}, "lookup_incomplete",
+            {"msft/conflicting"})
+        self.config["attribution_policy"] = "/private/attribution-policy.json"
+        completed = subprocess.CompletedProcess(
+            [], 0, stdout="- msft/COIN_AI_SDK: Updated the design.", stderr="",
+        )
+        with patch.object(coaching.Policy, "load") as load, \
+                patch.object(coaching.Resolver, "snapshot", return_value=snapshot), \
+                patch.object(coaching.subprocess, "run", return_value=completed) as invoke:
+            report, _ = coaching.chronicle("standup", self.root, self.config)
+        load.assert_called_once_with(Path(self.config["attribution_policy"]))
+        prompt = invoke.call_args.args[0][2]
+        mapping = json.loads(prompt.split("\n")[-1])
+        self.assertEqual(mapping, {
+            "msft/COIN_AI_SDK": [ids[0]], "personal/copilot-otel": [ids[1]],
+        })
+        self.assertNotIn("/private/", prompt)
+        items = [{**ITEMS[1], "repository": "msft/COIN_AI_SDK"}]
+        result, calls = self.execute(items, {**REPORTS, "standup": report})
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(calls[-1][1][0]["Repository"], "msft/COIN_AI_SDK")
+        self.assertFalse(any(session_id in json.dumps(calls) for session_id in ids))
+
+    def test_attribution_failure_stops_standup_before_paid_call(self) -> None:
+        self.config["attribution_policy"] = "/private/attribution-policy.json"
+        with patch.object(coaching.Policy, "load"), \
+                patch.object(coaching.Resolver, "snapshot",
+                             return_value=Snapshot({}, {}, "lookup_failed")), \
+                patch.object(coaching.subprocess, "run") as invoke:
+            with self.assertRaisesRegex(coaching.CoachingError, "attribution_lookup_failed"):
+                coaching.chronicle("standup", self.root, self.config)
+        invoke.assert_not_called()
+
+    def test_attribution_session_ids_cannot_reach_azure_in_the_report(self) -> None:
+        self.config["attribution_policy"] = "/private/attribution-policy.json"
+        completed = subprocess.CompletedProcess(
+            [], 0, stdout=f"- Source: {coaching.uuid.uuid4()}", stderr="",
+        )
+        with patch.object(coaching, "standup_prompt", return_value="/chronicle standup"), \
+                patch.object(coaching.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(coaching.CoachingError, "contains_session_id"):
+                coaching.chronicle("standup", self.root, self.config)
 
     def test_failed_upload_is_republished_from_receipt_without_rerunning_chronicle(self) -> None:
         def send(url, audience, body):
@@ -272,6 +325,8 @@ class CoachingTests(unittest.TestCase):
             self.assertEqual(installed["WorkingDirectory"], str(self.root / "runtime"))
             self.assertEqual(installed["StartInterval"], 3600)
             self.assertTrue((self.root / "runtime/tools/coaching.py").exists())
+            self.assertTrue((self.root / "runtime/tools/attribution.py").exists())
+            self.assertTrue((self.root / "runtime/tools/native_sessions.py").exists())
             self.assertFalse(any("--execute" in call.args[0] for call in invoke.call_args_list))
 
     def test_scheduled_run_waits_for_nine_and_runs_once_per_day(self) -> None:
